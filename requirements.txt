@@ -1,0 +1,8 @@
+torch>=2.0
+torchvision
+lightning>=2.0
+datasets
+scipy
+opencv-python
+scikit-image
+matplotlib
