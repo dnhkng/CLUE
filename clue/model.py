@@ -317,9 +317,9 @@ class CLUEModel(L.LightningModule):
 
         calib_metrics = compute_calibration_metrics(sq_error, variance)
 
-        self.log("val/loss", loss, prog_bar=True)
-        self.log("val/calibration_ratio", calib_metrics["calibration_ratio"], prog_bar=True)
-        self.log("val/spearman_corr", calib_metrics["spearman_correlation"])
+        self.log("val/loss", loss, prog_bar=True, sync_dist=True)
+        self.log("val/calibration_ratio", calib_metrics["calibration_ratio"], prog_bar=True, sync_dist=True)
+        self.log("val/spearman_corr", calib_metrics["spearman_correlation"], sync_dist=True)
 
         return loss
 
