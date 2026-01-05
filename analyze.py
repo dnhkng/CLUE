@@ -10,16 +10,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from scipy.stats import spearmanr
-from skimage.segmentation import slic
 from datasets import load_dataset
 from torchvision import transforms
 
-from clue import CLUEModel, CLUEConfig
+from clue import CLUEModel
 
 
 def load_model(checkpoint_path: str, device: str = "cuda") -> CLUEModel:
     """Load trained model from checkpoint."""
-    model = CLUEModel.load_from_checkpoint(checkpoint_path, map_location=device)
+    model = CLUEModel.load_from_checkpoint(checkpoint_path, weights_only = False, map_location=device)
     model.eval()
     model.to(device)
     return model
@@ -29,7 +28,9 @@ def get_uncertainty_map(model: CLUEModel, image: torch.Tensor) -> np.ndarray:
     """Extract uncertainty map from model."""
     with torch.no_grad():
         log_var = model.forward_for_analysis(image.unsqueeze(0))
-        uncertainty = log_var[0].cpu().numpy()  # [num_patches]
+        # Convert log variance to variance
+        variance = torch.exp(log_var)
+        uncertainty = variance[0].cpu().numpy()  # [num_patches]
 
     # Reshape to 2D grid
     num_patches = int(math.sqrt(len(uncertainty)))
@@ -145,7 +146,7 @@ def analyze_image(
 
     # Learned uncertainty
     im = axes[0, 1].imshow(uncertainty, cmap="hot")
-    axes[0, 1].set_title(f"CLUE Uncertainty")
+    axes[0, 1].set_title("CLUE Uncertainty (Variance)")
     axes[0, 1].axis("off")
     plt.colorbar(im, ax=axes[0, 1], fraction=0.046)
 
@@ -189,6 +190,7 @@ def main():
     parser.add_argument("--num_images", type=int, default=50, help="Number of images to analyze")
     parser.add_argument("--output_dir", type=str, default="outputs/analysis")
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--dataset", type=str, default="tiny-imagenet", choices=["tiny-imagenet", "imagenet-1k"], help="Dataset to use")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -198,8 +200,29 @@ def main():
     model = load_model(args.checkpoint, args.device)
     config = model.config
 
-    print("Loading dataset...")
-    dataset = load_dataset("zh-plus/tiny-imagenet", split="valid")
+    print(f"Loading dataset {args.dataset}...")
+    if args.dataset == "tiny-imagenet":
+        try:
+            dataset = load_dataset("zh-plus/tiny-imagenet", split="valid")
+        except:
+            print("Could not load tiny-imagenet")
+            return
+    elif args.dataset == "imagenet-1k":
+        try:
+            # Load from local parquet files
+            import glob
+            parquet_pattern = "/mnt/storage8tb/Datasets/imagenet-1k/test-*.parquet"
+            parquet_files = sorted(glob.glob(parquet_pattern))
+
+            if not parquet_files:
+                raise FileNotFoundError(f"No parquet files found at: {parquet_pattern}")
+
+            print(f"Loading ImageNet from {len(parquet_files)} parquet file(s)")
+            dataset = load_dataset("parquet", data_files=parquet_files, split="train")
+            print(f"Loaded {len(dataset)} images")
+        except Exception as e:
+            print(f"Could not load imagenet-1k: {e}")
+            return
 
     transform = transforms.Compose([
         transforms.Resize(config.image_size),
@@ -211,8 +234,11 @@ def main():
     all_correlations = {"sobel": [], "variance": [], "entropy": []}
 
     print(f"Analyzing {args.num_images} images...")
-    for idx in range(min(args.num_images, len(dataset))):
-        item = dataset[idx]
+    
+    for idx, item in enumerate(dataset):
+        if idx >= args.num_images:
+            break
+            
         img = item["image"]
         if img.mode != "RGB":
             img = img.convert("RGB")

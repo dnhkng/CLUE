@@ -1,0 +1,51 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environments
+.venv/
+venv/
+ENV/
+env/
+
+# Logs
+*.log
+
+# Project specific outputs
+outputs/*/checkpoints/*.ckpt
+outputs/*/clue*/
+outputs/*/version_*/
+
+# Keep final analysis outputs but ignore intermediate ones
+outputs/comparison*/
+outputs/analysis_*/
+outputs/attention_*/
+outputs/debug_*/
+
+# Temporary markdown files
+*_SESSION.md
+*_REPORT.md
+*_PLAN.md
+COMPARISON.md
+NEPA.md
+GPU_SETUP_SUCCESS.md
+SETUP_COMPLETE.md
+TRAINING_STATUS.md
+
+# OS-specific files
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+Desktop.ini
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Model checkpoints
+checkpoints/
+*.ckpt

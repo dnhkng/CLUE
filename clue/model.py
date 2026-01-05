@@ -43,12 +43,16 @@ class RoPE(nn.Module):
         self.head_dim = config.hidden_size // config.num_attention_heads
         self.num_patches_h = config.image_size // config.patch_size
         self.num_patches_w = config.image_size // config.patch_size
+        self.pos_embed_rescale = config.pos_embed_rescale
 
         inv_freq = 1.0 / (config.rope_theta ** torch.arange(0, 1, 4 / self.head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def forward(self, device: torch.device, dtype: torch.dtype):
         coords = get_patch_coords(self.num_patches_h, self.num_patches_w, device)
+        # Apply rescale to coordinates
+        coords = coords * self.pos_embed_rescale
+        
         angles = 2 * math.pi * coords[:, :, None] * self.inv_freq[None, None, :]
         angles = angles.flatten(1, 2).tile(2)
         return torch.cos(angles).to(dtype), torch.sin(angles).to(dtype)
@@ -62,17 +66,28 @@ class Attention(nn.Module):
         self.num_heads = config.num_attention_heads
         self.head_dim = config.hidden_size // config.num_attention_heads
         self.scale = self.head_dim ** -0.5
+        self.is_causal = config.is_causal
 
         self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.qkv_bias)
         self.proj = nn.Linear(config.hidden_size, config.hidden_size)
 
         if config.qk_norm:
-            self.q_norm = nn.LayerNorm(self.head_dim, eps=config.layer_norm_eps)
-            self.k_norm = nn.LayerNorm(self.head_dim, eps=config.layer_norm_eps)
+            self.q_norm = nn.LayerNorm(
+                self.head_dim, 
+                eps=config.layer_norm_eps, 
+                elementwise_affine=config.qk_norm_affine,
+                bias=config.qk_norm_bias
+            )
+            self.k_norm = nn.LayerNorm(
+                self.head_dim, 
+                eps=config.layer_norm_eps, 
+                elementwise_affine=config.qk_norm_affine,
+                bias=config.qk_norm_bias
+            )
         else:
             self.q_norm = self.k_norm = nn.Identity()
 
-    def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor):
+    def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor, output_attentions: bool = False):
         B, T, C = x.shape
         qkv = self.qkv(x).reshape(B, T, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
@@ -82,23 +97,47 @@ class Attention(nn.Module):
         q, k = apply_rope(q, k, rope_cos, rope_sin)
 
         attn = (q @ k.transpose(-2, -1)) * self.scale
+        
+        if self.is_causal:
+            mask = torch.full((T, T), float("-inf"), device=x.device).triu(1)
+            attn = attn + mask
+
         attn = attn.softmax(dim=-1)
         x = (attn @ v).transpose(1, 2).reshape(B, T, C)
 
-        return self.proj(x)
+        x = self.proj(x)
+        
+        if output_attentions:
+            return x, attn
+        return x
 
 
 class MLP(nn.Module):
-    """Simple feed-forward network."""
+    """Feed-forward network, supports standard and gated (GLU) variants."""
 
     def __init__(self, config: CLUEConfig):
         super().__init__()
-        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
+        self.use_gated_mlp = config.use_gated_mlp
+        
+        if config.hidden_act == "gelu":
+            self.act = nn.GELU()
+        else:
+            self.act = nn.ReLU() # Fallback
+
+        if self.use_gated_mlp:
+            self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size * 2)
+        else:
+            self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
+            
         self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
-        self.act = nn.GELU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(self.act(self.fc1(x)))
+        if self.use_gated_mlp:
+            x = self.fc1(x)
+            x, gate = x.chunk(2, dim=-1)
+            return self.fc2(x * self.act(gate))
+        else:
+            return self.fc2(self.act(self.fc1(x)))
 
 
 class TransformerBlock(nn.Module):
@@ -119,8 +158,12 @@ class TransformerBlock(nn.Module):
 
         self.drop_path = drop_path
 
-    def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor):
-        attn_out = self.attn(self.norm1(x), rope_cos, rope_sin)
+    def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor, output_attentions: bool = False):
+        if output_attentions:
+            attn_out, attn_weights = self.attn(self.norm1(x), rope_cos, rope_sin, output_attentions=True)
+        else:
+            attn_out = self.attn(self.norm1(x), rope_cos, rope_sin)
+            
         if self.ls1 is not None:
             attn_out = attn_out * self.ls1
         if self.drop_path > 0 and self.training:
@@ -134,6 +177,8 @@ class TransformerBlock(nn.Module):
             mlp_out = self._drop_path(mlp_out)
         x = x + mlp_out
 
+        if output_attentions:
+            return x, attn_weights
         return x
 
     def _drop_path(self, x: torch.Tensor) -> torch.Tensor:
@@ -201,8 +246,10 @@ class CLUEModel(L.LightningModule):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
             elif isinstance(m, nn.LayerNorm):
-                nn.init.ones_(m.weight)
-                nn.init.zeros_(m.bias)
+                if m.elementwise_affine:
+                    nn.init.ones_(m.weight)
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
 
     def create_random_mask(self, batch_size: int, num_patches: int) -> torch.Tensor:
         """Create random mask. True = masked (predict this patch)."""
@@ -213,7 +260,7 @@ class CLUEModel(L.LightningModule):
             mask[i, indices] = True
         return mask
 
-    def forward(self, pixel_values: torch.Tensor, mask: torch.Tensor = None):
+    def forward(self, pixel_values: torch.Tensor, mask: torch.Tensor = None, output_attentions: bool = False):
         B = pixel_values.shape[0]
 
         # Patch embedding
@@ -239,8 +286,13 @@ class CLUEModel(L.LightningModule):
         rope_cos, rope_sin = self.rope(self.device, x.dtype)
 
         # Transformer
+        attentions = []
         for block in self.blocks:
-            x = block(x, rope_cos, rope_sin)
+            if output_attentions:
+                x, attn = block(x, rope_cos, rope_sin, output_attentions=True)
+                attentions.append(attn)
+            else:
+                x = block(x, rope_cos, rope_sin)
         x = self.norm(x)
 
         # Predict embeddings and uncertainty
@@ -253,12 +305,17 @@ class CLUEModel(L.LightningModule):
             mask
         ], dim=1)
 
-        return {
+        output = {
             "pred_embed": pred_embed,
             "target_embed": target_embed,
             "log_var": log_var,
             "mask": full_mask,
         }
+        
+        if output_attentions:
+            output["attentions"] = attentions
+            
+        return output
 
     def forward_for_analysis(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """Forward pass without masking, returns uncertainty map for each patch."""
@@ -318,6 +375,10 @@ class CLUEModel(L.LightningModule):
         calib_metrics = compute_calibration_metrics(sq_error, variance)
 
         self.log("val/loss", loss, prog_bar=True, sync_dist=True)
+        self.log("val/mse", metrics["mean_sq_error"], sync_dist=True)
+        self.log("val/variance", metrics["mean_variance"], sync_dist=True)
+        self.log("val/log_var_mean", metrics["mean_log_var"], sync_dist=True)
+        self.log("val/log_var_std", metrics["std_log_var"], sync_dist=True)
         self.log("val/calibration_ratio", calib_metrics["calibration_ratio"], prog_bar=True, sync_dist=True)
         self.log("val/spearman_corr", calib_metrics["spearman_correlation"], sync_dist=True)
 

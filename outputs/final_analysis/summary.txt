@@ -1,0 +1,15 @@
+CLUE Attention & Embedding Analysis
+============================================================
+
+Checkpoint: outputs/large_imagenet_mask75/checkpoints/clue-epoch=04-val/loss=-0.0972.ckpt
+Images analyzed: 10
+Query positions per image: 3
+
+ATTENTION STATISTICS:
+  Long-range attention: 0.895
+  Local attention: 0.020
+  Long-range/Local ratio: 45.04x
+
+EMBEDDING STATISTICS:
+  High similarity ratio: 29.2%
+  Mean similarity: 0.221
