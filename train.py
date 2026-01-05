@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 import lightning as L
-from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor
+from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
 from lightning.pytorch.loggers import TensorBoardLogger
 
 from clue import CLUEConfig, CLUEModel, TinyImageNetDataModule, ImageNetDataModule
@@ -128,6 +128,12 @@ def main():
             mode="min",
             save_top_k=3,
             save_last=True,
+        ),
+        EarlyStopping(
+            monitor="val/loss",
+            patience=3,
+            mode="min",
+            verbose=True,
         ),
         LearningRateMonitor(logging_interval="epoch"),
     ]
